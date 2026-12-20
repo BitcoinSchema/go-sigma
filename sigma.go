@@ -1,291 +1,154 @@
+// Package sigma signs and verifies SIGMA signatures in Bitcoin SV transaction
+// outputs.
+//
+// SIGMA binds a signature to the bytes of a locking script and to one
+// outpoint spent by the same transaction, so the signed data cannot be
+// replayed in another transaction. A signed output looks like:
+//
+//	<data ...> OP_RETURN SIGMA <algorithm> <address> <signature> <vin>
+//	<data ...> OP_RETURN <data ...> | SIGMA <algorithm> <address> <signature> <vin>
+//
+// The separator before "SIGMA" is OP_RETURN when the script has none yet, and
+// otherwise the one-byte push of "|" (0x01 0x7c). A section counts only if
+// the separator is followed by a push of "SIGMA" and exactly four more
+// pushes, with no other opcode among them; this one rule drives counting,
+// parsing, hashing, signing and verifying, as in sigma-protocol and
+// @1sat/templates. An output can carry several SIGMA instances, each
+// appended after the previous one; instance n signs everything before its
+// own separator, which includes instances 0..n-1.
+//
+// # Message
+//
+// For instance n of output vout, with vin the input named by the instance:
+//
+//	inputHash   = sha256(txid ‖ vout_le32)      // txid of tx.Inputs[vin] in display (big-endian) order
+//	dataHash    = sha256(script[:separator])    // raw locking-script bytes before the separator of instance n
+//	messageHash = sha256(inputHash ‖ dataHash)  // a single sha256
+//
+// messageHash is what gets signed. With the BSM algorithm it is signed as a
+// Bitcoin Signed Message (compact, recoverable signature, address check);
+// with BRC77 it is signed as a BRC-77 signed message. This matches
+// sigma-protocol (JavaScript), @1sat/templates and the signatures on mainnet.
+//
+// # Verifying
+//
+// Callers that already parsed the fields (for example from a BitCom tape) use
+// [Verify] or [VerifyBase64]. Callers holding only the transaction use
+// [VerifyOutput], which finds and checks every instance in one pass over the
+// script. [VerifyMessage] checks a signature over arbitrary bytes.
+//
+// Nothing in this package panics on malformed scripts, missing outputs or
+// out-of-range input indexes; those return errors.
 package sigma
 
 import (
-	"encoding/binary"
-	"fmt"
+	"errors"
 	"strconv"
-
-	bsm "github.com/bsv-blockchain/go-sdk/compat/bsm"
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	hash "github.com/bsv-blockchain/go-sdk/primitives/hash"
-	"github.com/bsv-blockchain/go-sdk/script"
-	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/bsv-blockchain/go-sdk/util"
 )
 
-type Algorithm string
-
+// Prefix is the protocol marker pushed right after the separator.
 const Prefix = "SIGMA"
 
-// const sigmaHex = "5349474d41"
+// Algorithm names the signature scheme written in a SIGMA instance.
+type Algorithm string
+
 const (
+	// BSM is a Bitcoin Signed Message signature over the message hash.
 	BSM Algorithm = "BSM"
+	// BRC77 is a BRC-77 signed message over the message hash.
+	BRC77 Algorithm = "BRC77"
+	// ECDSA is a legacy algorithm name some writers used for BSM signatures.
+	// Verification treats it as BSM. Signing never writes it.
+	ECDSA Algorithm = "ECDSA"
+	// SHA256ECDSA is a legacy algorithm name some writers used for BSM
+	// signatures. Verification treats it as BSM. Signing never writes it.
+	SHA256ECDSA Algorithm = "SHA256-ECDSA"
 )
 
-type AuthToken struct {
-	Type  string
-	Value string
-	Key   string
-}
-
-type RemoteSigningResponse struct {
-	Address string
-	Sig     string
-	Message string
-	Ts      int
-}
-
+// Sig is one SIGMA signature as written in a script.
 type Sig struct {
-	Address    string
-	Signature  []byte
-	Algorithm  Algorithm
-	Vin        int
+	// Address is the signer's P2PKH address.
+	Address string
+	// Signature is the raw signature: 65 compact bytes for BSM, the BRC-77
+	// wire format for BRC77.
+	Signature []byte
+	// Algorithm is the signature scheme.
+	Algorithm Algorithm
+	// Vin is the index of the input whose outpoint is signed. -1 means the
+	// input with the same index as the output; signers resolve it before
+	// writing, so it rarely appears on chain.
+	Vin int
+	// TargetVout is the output the signature was read from or written to. It
+	// is informational; the verify functions take the output index as an
+	// argument.
 	TargetVout int
 }
 
-type SignResponse struct {
-	Sig
-	SigmaScript *script.Script
-	SignedTx    *transaction.Transaction
-}
+// Errors returned by this package. Wrapped errors can be matched with
+// errors.Is.
+var (
+	// ErrNoTransaction is returned when the transaction is nil.
+	ErrNoTransaction = errors.New("sigma: no transaction")
+	// ErrOutputOutOfRange is returned when the output index does not name an
+	// output with a locking script.
+	ErrOutputOutOfRange = errors.New("sigma: output index out of range")
+	// ErrInputOutOfRange is returned when the signature's input index does
+	// not name an input of the transaction.
+	ErrInputOutOfRange = errors.New("sigma: input index out of range")
+	// ErrMissingSourceTXID is returned when the referenced input has no
+	// source transaction id.
+	ErrMissingSourceTXID = errors.New("sigma: input has no source txid")
+	// ErrInstanceNotFound is returned when the output has no SIGMA instance
+	// with the requested index.
+	ErrInstanceNotFound = errors.New("sigma: instance not found")
+	// ErrMalformedScript is returned when a script ends in the middle of a
+	// push, or a SIGMA instance is missing fields.
+	ErrMalformedScript = errors.New("sigma: malformed script")
+	// ErrUnsupportedAlgorithm is returned for algorithm names this package
+	// cannot verify or sign.
+	ErrUnsupportedAlgorithm = errors.New("sigma: unsupported algorithm")
+	// ErrInvalidAddress is returned when the address is not a valid P2PKH
+	// address.
+	ErrInvalidAddress = errors.New("sigma: invalid address")
+	// ErrInvalidSignature is returned when a signature is malformed or does
+	// not verify.
+	ErrInvalidSignature = errors.New("sigma: invalid signature")
+	// ErrAddressMismatch is returned when a signature verifies but was made
+	// by a key other than the one the address names.
+	ErrAddressMismatch = errors.New("sigma: signer does not match address")
+	// ErrRecipientRequired is returned for a BRC-77 signature addressed to a
+	// specific recipient when no recipient key was given.
+	ErrRecipientRequired = errors.New("sigma: BRC-77 signature requires the recipient's key")
+)
 
-type Sigma struct {
-	inputHash     []byte
-	dataHash      []byte
-	transaction   *transaction.Transaction
-	sigmaInstance int
-	refVin        int
-	targetVout    int
-	sig           Sig
-}
-
-func NewSigma(transaction transaction.Transaction, targetVout, sigmaInstance, refVin int) *Sigma {
-	return &Sigma{
-		transaction:   &transaction,
-		targetVout:    targetVout,
-		sigmaInstance: sigmaInstance,
-		refVin:        refVin,
+// parseVin parses the decimal vin field. It accepts an optional leading '-'
+// so that -1 can round-trip, and rejects anything else that is not a plain
+// base-10 int32.
+func parseVin(b []byte) (int, bool) {
+	if len(b) == 0 || len(b) > 11 {
+		return 0, false
 	}
-}
-
-func (s *Sigma) SetHashes() {
-	s.inputHash = s.GetInputHash()
-	s.dataHash = s.getDataHash()
-}
-
-func (s *Sigma) SetTargetVout(targetVout int) {
-	s.targetVout = targetVout
-}
-
-func (s *Sigma) SetSigmaInstance(sigmaInstance int) {
-	s.sigmaInstance = sigmaInstance
-}
-
-func (s *Sigma) GetMessageHash() []byte {
-	combinedBytes := append(s.inputHash, s.dataHash...)
-	return hash.Sha256d(combinedBytes)
-}
-
-func (s *Sigma) Sign(privateKey *ec.PrivateKey) *SignResponse {
-
-	// Get the message hash to sign
-	s.SetHashes()
-	messageHash := s.GetMessageHash()
-
-	signature, err := bsm.SignMessage(privateKey, messageHash)
-	if err != nil {
-		fmt.Printf("error signing message: %v\n", err)
-		return nil
-	}
-
-	// Get the address from the public key
-	add, err := script.NewAddressFromPublicKey(privateKey.PubKey(), true)
-	if err != nil {
-		fmt.Printf("error getting address from public key: %v\n", err)
-		return nil
-	}
-
-	vin := s.refVin
-	if vin == -1 {
-		vin = s.targetVout
-	}
-
-	output := s.transaction.Outputs[s.targetVout]
-	hasOpReturn := false
-	for pos := 0; pos < len(*output.LockingScript); {
-		if op, err := output.LockingScript.ReadOp(&pos); err != nil {
-			fmt.Printf("error reading op: %v\n", err)
-			return nil
-		} else if op.Op == script.OpRETURN {
-			hasOpReturn = true
-			break
+	neg := b[0] == '-'
+	if neg {
+		b = b[1:]
+		if len(b) == 0 {
+			return 0, false
 		}
 	}
-
-	if hasOpReturn {
-		output.LockingScript.AppendPushData([]byte{'|'})
-	} else {
-		output.LockingScript.AppendOpcodes(script.OpRETURN)
-	}
-	output.LockingScript.AppendPushData([]byte(Prefix))
-	output.LockingScript.AppendPushData([]byte(BSM))
-	output.LockingScript.AppendPushData([]byte(add.AddressString))
-	output.LockingScript.AppendPushData(signature)
-	output.LockingScript.AppendPushData([]byte(strconv.Itoa(vin)))
-
-	s.sig = Sig{
-		Algorithm:  BSM,
-		Address:    add.AddressString,
-		Signature:  signature,
-		Vin:        vin,
-		TargetVout: s.targetVout,
-	}
-	return &SignResponse{
-		SigmaScript: output.LockingScript,
-		SignedTx:    s.transaction,
-		Sig:         s.sig,
-	}
-}
-
-func (s *Sigma) RemoteSign(keyHost string, authToken *AuthToken) (SignResponse, error) {
-	// implementation needed
-	return SignResponse{}, nil
-}
-
-// GetSig gets the target instance and returns its values
-func (s *Sigma) GetSig(scr *script.Script) (*Sig, error) {
-	occurrences := 0
-	for pos := 0; pos < len(*scr); {
-		if op, err := scr.ReadOp(&pos); err != nil {
-			return nil, err
-		} else if op.Op == script.OpRETURN || (op.Op == script.OpDATA1 && op.Data[0] == '|') {
-			if op, err = scr.ReadOp(&pos); err != nil {
-				return nil, err
-			}
-			if op.Op == script.OpDATA5 && string(op.Data) == Prefix {
-				if occurrences == s.sigmaInstance {
-					if algoOp, err := scr.ReadOp(&pos); err != nil {
-						return nil, err
-					} else if addOp, err := scr.ReadOp(&pos); err != nil {
-						return nil, err
-					} else if sigOp, err := scr.ReadOp(&pos); err != nil {
-						return nil, err
-					} else if vinOp, err := scr.ReadOp(&pos); err != nil {
-						return nil, err
-					} else if vin, err := strconv.Atoi(string(vinOp.Data)); err != nil {
-						return nil, err
-					} else {
-						return &Sig{
-							Algorithm: Algorithm(string(algoOp.Data)),
-							Address:   string(addOp.Data),
-							Signature: sigOp.Data,
-							Vin:       vin,
-						}, nil
-					}
-				}
-				occurrences++
-			}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
 		}
+		n = n*10 + int(c-'0')
 	}
-
-	return nil, fmt.Errorf("no signature found")
+	if n > 1<<31-1 {
+		return 0, false
+	}
+	if neg {
+		n = -n
+	}
+	return n, true
 }
 
-func (s *Sigma) Verify() bool {
-	script := s.transaction.Outputs[s.targetVout].LockingScript
-	sig, err := s.GetSig(script)
-
-	if err != nil {
-		fmt.Println("Error parsing script:", err)
-		return false
-	}
-
-	s.sig = *sig
-
-	err = bsm.VerifyMessage(s.sig.Address, s.sig.Signature, s.GetMessageHash())
-	if err != nil {
-		fmt.Printf("Error verifying signature: %v\n", err)
-		return false
-	}
-	return true
-}
-
-func (s *Sigma) GetInputHash() []byte {
-	vin := s.refVin
-	if vin == -1 {
-		vin = s.targetVout
-	}
-	txIn := s.transaction.Inputs[vin]
-	if txIn != nil {
-		indexBytes := make([]byte, 4)
-		binary.LittleEndian.PutUint32(indexBytes, uint32(txIn.SourceTxOutIndex))
-		outpointBytes := append(util.ReverseBytes(txIn.SourceTXID.CloneBytes()), indexBytes...)
-		return hash.Sha256(outpointBytes)
-	}
-	// return dummy hash or handle error
-	return hash.Sha256(make([]byte, 32))
-}
-
-func (s *Sigma) getDataHash() []byte {
-	if s.transaction == nil {
-		fmt.Println("error getting transaction")
-		return nil
-	}
-
-	output := s.getTargetTxOut()
-	if output == nil {
-		fmt.Println("error getting target tx out")
-		return nil
-	}
-
-	occurrences := 0
-	prevPos := 0
-	for pos := 0; pos < len(*output.LockingScript); {
-		op, err := output.LockingScript.ReadOp(&pos)
-		if err != nil {
-			break
-		}
-
-		if op.Op == script.OpRETURN || (op.Op == script.OpDATA1 && op.Data[0] == '|') {
-			if op, err := output.LockingScript.ReadOp(&pos); err != nil {
-				break
-			} else if op.Op == script.OpDATA5 && string(op.Data) == Prefix {
-				if occurrences == s.sigmaInstance {
-					// The -1 accounts for either the OP_RETURN or "|" separator which is not signed
-					return hash.Sha256((*output.LockingScript)[:prevPos])
-				}
-				occurrences++
-			}
-		}
-		prevPos = pos
-	}
-
-	// If no endIndex found, return the hash for the entire script
-	return hash.Sha256(*output.LockingScript)
-}
-
-func (s *Sigma) getTargetTxOut() *transaction.TransactionOutput {
-	if s.transaction == nil {
-		return nil
-	}
-	return s.transaction.Outputs[s.targetVout]
-}
-
-func (s *Sigma) GetSigInstanceCount() int {
-	output := s.getTargetTxOut()
-	if output == nil {
-		// handle error or return 0 if appropriate
-		return 0
-	}
-
-	count := 0
-	if scriptChunks, err := script.DecodeScript(*output.LockingScript); err == nil {
-		for _, chunk := range scriptChunks {
-			if chunk.Op == script.OpDATA5 && string(chunk.Data) == Prefix {
-				count++
-			}
-		}
-	}
-
-	return count
-}
+func formatVin(vin int) []byte { return strconv.AppendInt(nil, int64(vin), 10) }

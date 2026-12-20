@@ -90,7 +90,7 @@ func matchAt(s []byte, sep, pos int) (marker, bool) {
 	pos = next
 	for i := range m.f {
 		op, data, next, ok := readOp(s, pos)
-		if !ok || !isPush(op) {
+		if !ok || !isPush(op) || isSeparator(op, data) {
 			return m, false
 		}
 		m.f[i], pos = data, next
@@ -107,8 +107,8 @@ func matchAt(s []byte, sep, pos int) (marker, bool) {
 // replacing and verifying, and it follows the same rule as sigma-protocol
 // and @1sat/templates: walking operation by operation, a section is a
 // separator (see isSeparator), then a push of "SIGMA", then exactly four
-// pushes (algorithm, address, signature, vin) with no other opcode among
-// them. Anything else is not a section and the walk moves on by one
+// pushes (algorithm, address, signature, vin), none of them a separator
+// and with no other opcode among them. Anything else is not a section and the walk moves on by one
 // operation. After a section the walk resumes after its vin push, so field
 // contents never start another section.
 func scan(s []byte, fn func(index int, m marker) bool) bool {

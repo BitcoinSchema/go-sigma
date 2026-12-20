@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/message"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -132,9 +131,10 @@ func SignInstance(tx *transaction.Transaction, vout, instance int, key *ec.Priva
 		if hasOpReturn(s) {
 			sep = []byte{0x01, '|'}
 		}
-		// Grow in place: bytes up to len(s) are not touched, so the
-		// caller's script is unchanged if a check below fails.
-		out = slices.Grow(s[:len(s):cap(s)], len(sep)+1+len(Prefix)+len(*fields))
+		// A fresh buffer: the caller's script, and any other output that
+		// shares its backing array, is never written.
+		out = make([]byte, 0, len(s)+len(sep)+1+len(Prefix)+len(*fields))
+		out = append(out, s...)
 		out = append(out, sep...)
 		out = append(out, byte(len(Prefix)))
 		out = append(out, Prefix...)
@@ -163,7 +163,10 @@ func SignInstance(tx *transaction.Transaction, vout, instance int, key *ec.Priva
 		return nil, err
 	}
 
-	*tx.Outputs[vout].LockingScript = out
+	// Point the output at a new script rather than writing through its
+	// pointer, which other outputs may share.
+	ls := script.Script(out)
+	tx.Outputs[vout].LockingScript = &ls
 	written.Index = instance
 	written.TargetVout = vout
 	return &written, nil

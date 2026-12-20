@@ -19,6 +19,8 @@ func NewSigFromTape(tape bpu.Tape, vout int) *Sig {
 // FromTape fills s from the first SIGMA instance in tape. See
 // [NewSigFromTape].
 func (s *Sig) FromTape(tape bpu.Tape, vout int) {
+	// Start empty, so nothing from an earlier read survives.
+	*s = Sig{TargetVout: vout}
 	start := -1
 	for i, cell := range tape.Cell {
 		if cell.S != nil && *cell.S == Prefix {
@@ -29,7 +31,6 @@ func (s *Sig) FromTape(tape bpu.Tape, vout int) {
 	if start < 0 || start+4 >= len(tape.Cell) {
 		return
 	}
-	s.TargetVout = vout
 	fields := tape.Cell[start+1 : start+5]
 	if fields[0].S != nil {
 		s.Algorithm = Algorithm(*fields[0].S)

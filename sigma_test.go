@@ -341,14 +341,18 @@ func TestSeparator(t *testing.T) {
 		require.Equal(t, 2, inst.Start)
 		require.NoError(t, Verify(tx, 0, 0, &inst.Sig))
 	})
-	t.Run("trailing incomplete section is refused", func(t *testing.T) {
-		// "OP_RETURN SIGMA a b c" would take the appended "|" as its fourth
-		// field and hide the new section.
+	t.Run("trailing incomplete section stays data", func(t *testing.T) {
+		// "OP_RETURN SIGMA a b c" is not an instance, and the appended "|"
+		// cannot become its fourth field, so the new section is found
+		// where it was written.
 		tx := unsignedTx(t, "OP_RETURN 5349474d41 61 62 63")
 		before := bytes.Clone(*tx.Outputs[0].LockingScript)
-		_, err := Sign(tx, 0, k, SignOptions{})
-		require.ErrorIs(t, err, ErrMalformedScript)
-		require.Equal(t, before, []byte(*tx.Outputs[0].LockingScript), "script unchanged")
+		inst, err := Sign(tx, 0, k, SignOptions{})
+		require.NoError(t, err)
+		require.Equal(t, len(before), inst.Start)
+		require.Equal(t, before, []byte(*tx.Outputs[0].LockingScript)[:len(before)])
+		require.Equal(t, 1, Count(*tx.Outputs[0].LockingScript))
+		require.NoError(t, Verify(tx, 0, 0, &inst.Sig))
 	})
 	t.Run("truncated script is refused", func(t *testing.T) {
 		tx := unsignedTx(t, opReturnASM)
@@ -523,7 +527,7 @@ func TestMalformedScripts(t *testing.T) {
 		{"pushdata1 SIGMA with four fields", cat(ret, []byte{0x4c, 0x05}, []byte(Prefix), push("BSM"), push("1abc"), sig65, push("0")), 1, 1},
 		{"pushdata1 pipe is not a separator", cat([]byte{0x4c, 0x01, '|'}, sigmaPush, push("BSM"), push("1abc"), sig65, push("0")), 0, 0},
 		{"SIGMA without separator", cat(sigmaPush, push("BSM"), push("1abc"), sig65, push("0")), 0, 0},
-		{"separator and SIGMA inside field slots", cat(ret, sigmaPush, push("BSM"), pipe, sigmaPush, push("BSM"), push("1abc"), sig65, push("7")), 1, 0},
+		{"separator in a field slot ends the section; the next one counts", cat(ret, sigmaPush, push("BSM"), pipe, sigmaPush, push("BSM"), push("1abc"), sig65, push("7")), 1, 1},
 	}
 	k, _ := testKeys(t)
 	for _, tt := range tests {
@@ -591,6 +595,38 @@ func TestFromTape(t *testing.T) {
 	} {
 		require.NotPanics(t, func() { NewSigFromTape(tape, 0) })
 	}
+
+	// Reusing a Sig keeps nothing from the previous read.
+	var r Sig
+	r.FromTape(full, 2)
+	r.FromTape(bpu.Tape{}, 1)
+	require.Equal(t, Sig{TargetVout: 1}, r)
+	r.FromTape(full, 2)
+	r.FromTape(bpu.Tape{Cell: []bpu.Cell{{S: str("SIGMA")}, {S: str("BSM")}, {}, {}, {S: str("4")}}}, 0)
+	require.Equal(t, Sig{Algorithm: BSM, Vin: 4}, r)
+}
+
+// Signing one output never changes another output that shares its
+// locking script, whether appending or replacing.
+func TestSignSharedScript(t *testing.T) {
+	k1, k2 := testKeys(t)
+	tx := unsignedTx(t, opReturnASM)
+	shared := tx.Outputs[0].LockingScript
+	before := bytes.Clone(*shared)
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: shared})
+
+	_, err := Sign(tx, 0, k1, SignOptions{})
+	require.NoError(t, err)
+	require.Equal(t, before, []byte(*tx.Outputs[1].LockingScript))
+	require.Equal(t, 1, Count(*tx.Outputs[0].LockingScript))
+
+	// Now share the signed script and replace instance 0 on output 0.
+	signed := bytes.Clone(*tx.Outputs[0].LockingScript)
+	tx.Outputs[1].LockingScript = tx.Outputs[0].LockingScript
+	_, err = SignInstance(tx, 0, 0, k2, SignOptions{})
+	require.NoError(t, err)
+	require.Equal(t, signed, []byte(*tx.Outputs[1].LockingScript))
+	require.NotEqual(t, signed, []byte(*tx.Outputs[0].LockingScript))
 }
 
 // verifyBSM agrees with go-sdk's BSM verifier on every input.

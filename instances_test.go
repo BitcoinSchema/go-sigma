@@ -131,12 +131,17 @@ func TestSignInstanceReplace(t *testing.T) {
 		require.Equal(t, 3, inst.Index)
 	})
 
-	t.Run("malformed instance is not replaced", func(t *testing.T) {
+	t.Run("incomplete section is not an instance; signing appends after it", func(t *testing.T) {
 		tx := unsignedTx(t, opReturnASM)
 		s := script.Script(append(bytes.Clone(*tx.Outputs[0].LockingScript), 0x01, '|', 0x05, 'S', 'I', 'G', 'M', 'A', 0x03, 'B', 'S', 'M'))
 		tx.Outputs[0].LockingScript = &s
-		_, err := SignInstance(tx, 0, 0, k2, SignOptions{})
-		require.ErrorIs(t, err, ErrMalformedScript)
+		before := bytes.Clone(s)
+		require.Equal(t, 0, Count(s))
+		inst, err := SignInstance(tx, 0, 0, k2, SignOptions{})
+		require.NoError(t, err)
+		require.Equal(t, len(before), inst.Start)
+		require.Equal(t, before, []byte(*tx.Outputs[0].LockingScript)[:len(before)])
+		require.NoError(t, Verify(tx, 0, 0, &inst.Sig))
 	})
 }
 
@@ -251,10 +256,10 @@ func TestScannerAgreement(t *testing.T) {
 		count int
 		seps  []int // separator offsets within tail
 	}{
-		{"pipe in signature slot", cat(pipe, sigma, push("BSM"), push("1abc"), pipe, push("0")), 1, []int{0}},
+		{"pipe in signature slot", cat(pipe, sigma, push("BSM"), push("1abc"), pipe, push("0")), 0, nil},
 		{"OP_RETURN in address slot", cat(pipe, sigma, push("BSM"), ret, sig65, push("0")), 0, nil},
 		{"non-push in slot, section after", cat(pipe, sigma, push("BSM"), []byte{script.OpDUP}, push("x"), push("y"), push("z"), pipe, sigma, push("BSM"), push("1abc"), sig65, push("0")), 1, []int{19}},
-		{"pipe+SIGMA in field slots", cat(pipe, sigma, push("BSM"), push("1abc"), pipe, sigma, push("BSM"), push("1abc"), sig65, push("0")), 1, []int{0}},
+		{"pipe+SIGMA in field slots", cat(pipe, sigma, push("BSM"), push("1abc"), pipe, sigma, push("BSM"), push("1abc"), sig65, push("0")), 1, []int{17}},
 		{"double separator", cat(pipe, pipe, sigma, push("BSM"), push("1abc"), sig65, push("0")), 1, []int{2}},
 		{"OP_RETURN then pipe", cat(ret, pipe, sigma, push("BSM"), push("1abc"), sig65, push("0")), 1, []int{1}},
 	}
